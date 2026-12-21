@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 
+static bool enable_hse(void);
 static uint32_t scale_clk_ahb(uint32_t sysclk, ahb_scaling_t ahb_scaling);
 static uint32_t scale_clk_apb(uint32_t sysclk, apb_scaling_t apb_scaling);
 
@@ -32,6 +33,27 @@ void RCC_EnableSYSCFG(void)
 	MMIO_WriteBitsRMW(&rcc->APB2ENR, RCC_APB2EN_SYSCFG_OFFSET, 1, 1);
 }
 
+bool RCC_EnableClock(rcc_clk_t clk)
+{
+	switch (clk)
+	{
+		case RCC_CLK_HSI:
+			return true; // Enabled by default
+		case RCC_CLK_HSE:
+			return enable_hse();
+		case RCC_CLK_PLL: // Not implemented yet
+		default:
+			return false;
+	}
+}
+
+void RCC_SelectClock(rcc_clk_t clk)
+{
+	volatile rcc_t* rcc = RCC_BASE;
+	
+	MMIO_WriteBitsRMW(&rcc->CFGR, RCC_CFG_SW_OFFSET, RCC_CFG_SW_WIDTH, clk);
+}
+
 uint32_t RCC_GetHCLK(void)
 {
 	volatile rcc_t* rcc = RCC_BASE;
@@ -46,6 +68,11 @@ uint32_t RCC_GetHCLK(void)
 		case SYSCLK_HSI:
 			return scale_clk_ahb(HSI_FREQ_HZ, ahb_scaling);
 		case SYSCLK_HSE:
+#ifdef HSE_FREQ_HZ
+			return scale_clk_ahb(HSE_FREQ_HZ, ahb_scaling);
+#else
+#error "HSE_FREQ_HZ not defined"
+#endif
 		case SYSCLK_PLL:
 		default:
 			while (1) { } // Not implemented yet; spin forever
@@ -64,6 +91,22 @@ uint32_t RCC_GetPCLK1(void)
 	uint32_t pclk1 = scale_clk_apb(sysclk, apb_scaling);
 
 	return pclk1;
+}
+
+static bool enable_hse(void)
+{
+	volatile rcc_t* rcc = RCC_BASE;
+	
+	MMIO_WriteBitsRMW(&rcc->CR, RCC_CR_HSEBYP_OFFSET, 1, 1);
+	MMIO_WriteBitsRMW(&rcc->CR, RCC_CR_HSEON_OFFSET, 1, 1);
+	
+	for (uint32_t i = 0; i < CLOCK_ENABLE_TIMEOUT_COUNT; i++)
+	{
+		if (MMIO_ReadBits(&rcc->CR, RCC_CR_HSERDY_OFFSET, 1))
+			return true;
+	}
+	
+	return false;
 }
 
 static uint32_t scale_clk_ahb(uint32_t sysclk, ahb_scaling_t ahb_scaling)

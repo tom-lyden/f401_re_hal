@@ -61,7 +61,7 @@ hardware-specific details out of application code.
 * SYSCFG peripheral clock enable
 * HCLK and PCLK1 frequency retrieval
 * AHB and APB1 prescaler handling
-* HSI clock source support
+* HSI and HSE clock source support
 
 ### SysTick
 

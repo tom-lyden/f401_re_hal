@@ -9,9 +9,19 @@
 
 #define HSI_FREQ_HZ (16000000U)
 
+#define CLOCK_ENABLE_TIMEOUT_COUNT (0xFFFFFU) // Arbitrary number
+
 #define RCC_BASE_ADDR (0x40023800U)
 #define RCC_BASE ((volatile rcc_t *)(RCC_BASE_ADDR))
 
+#define RCC_CR_HSEON_OFFSET (16)
+#define RCC_CR_HSERDY_OFFSET (17)
+#define RCC_CR_HSEBYP_OFFSET (18)
+#define RCC_CR_PLLON_OFFSET (24)
+#define RCC_CR_PLLRDY_OFFSET (25)
+
+#define RCC_CFG_SW_OFFSET (0)
+#define RCC_CFG_SW_WIDTH (2)
 #define RCC_CFG_SWS_OFFSET (2)
 #define RCC_CFG_SWS_WIDTH (2)
 #define RCC_CFG_HPRE_OFFSET (4)
