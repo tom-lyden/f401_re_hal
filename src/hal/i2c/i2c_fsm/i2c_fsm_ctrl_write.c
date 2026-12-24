@@ -237,7 +237,7 @@ static void i2c_fsm_done_update(i2c_callback_ctx_t* ctx)
 
 static void i2c_fsm_err_enter(i2c_callback_ctx_t* ctx)
 {
-	ctx->req->state = I2C_BUS_REQ_ERROR;
+	ctx->has_failed = true;
 
 	volatile i2c_t* i2c = I2C_PORT_ADDR(ctx->bus);
 	uint32_t sr1 = i2c->SR1;
@@ -245,12 +245,10 @@ static void i2c_fsm_err_enter(i2c_callback_ctx_t* ctx)
 	if (READ_BIT(sr1, I2C_SR1_BERR_OFFSET))
 	{
 		MMIO_WriteBitsRMW(&i2c->SR1, I2C_SR1_BERR_OFFSET, 1, 0);
-		I2C_FSM_SetState(ctx->fsm, I2C_FSM_STATE_DONE); // TODO: Recover appropriately
 	}
 	if (READ_BIT(sr1, I2C_SR1_ARLO_OFFSET))
 	{
 		MMIO_WriteBitsRMW(&i2c->SR1, I2C_SR1_ARLO_OFFSET, 1, 0);
-		I2C_FSM_SetState(ctx->fsm, I2C_FSM_STATE_DONE); // TODO: Recover appropriately
 	}
 	if (READ_BIT(sr1, I2C_SR1_AF_OFFSET))
 	{
@@ -260,7 +258,6 @@ static void i2c_fsm_err_enter(i2c_callback_ctx_t* ctx)
 	if (READ_BIT(sr1, I2C_SR1_OVR_OFFSET))
 	{
 		MMIO_WriteBitsRMW(&i2c->SR1, I2C_SR1_OVR_OFFSET, 1, 0);
-		I2C_FSM_SetState(ctx->fsm, I2C_FSM_STATE_DONE); // TODO: Recover appropriately
 	}
 }
 

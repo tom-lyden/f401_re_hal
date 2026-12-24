@@ -10,6 +10,7 @@
 #include <gpio.h>
 #include <mmio.h>
 #include <rcc.h>
+#include <ticks.h>
 
 #include <nvic.h>
 #include <stm32f401re_interrupts.h>
@@ -21,6 +22,7 @@
 #define HZ_TO_MHZ(hz) ((hz) / 1000000UL)
 #define NSEC_PER_SEC (1000000000UL)
 #define MAX_VALUE_IN_WIDTH(width) ((1U << (width)) - 1)
+#define SWRST_RELEASE_SPINS (100U)
 
 typedef enum
 {
@@ -31,9 +33,20 @@ typedef enum
 
 typedef struct
 {
+	i2c_clk_mode_t clk_mode;
+	uint32_t clk_freq_hz;
+	uint32_t pclk1;
+	uint8_t freq;
+	uint32_t timeout_ticks;
+} i2c_bus_cfg_t;
+
+typedef struct
+{
 	i2c_req_t* req;
 	i2c_fsm_t fsm;
 	i2c_queue_t queue;
+	i2c_bus_cfg_t bus_cfg;
+	uint32_t req_start_ticks;
 	bool is_initialized;
 } i2c_bus_ctrl_t;
 
@@ -50,15 +63,18 @@ static uint8_t calculate_freq(uint32_t pclk1);
 static uint16_t calculate_ccr(i2c_clk_mode_t clk_mode, uint32_t clk_freq_hz, uint32_t pclk1);
 static uint8_t calculate_trise(i2c_clk_mode_t clk_mode, uint32_t pclk1);
 static void update_i2c_bus(i2c_bus_t bus);
+static void recover_i2c_bus(i2c_bus_t bus);
 static void handle_event(i2c_bus_t bus);
 static void handle_error(i2c_bus_t bus);
 
-static void configure_peripheral(i2c_bus_t bus, const i2c_cfg_t* cfg, uint32_t pclk1, uint8_t freq);
+static void configure_peripheral(i2c_bus_t bus);
+static void set_interrupts(i2c_bus_t bus, bool enable);
 
 void I2C_Init(const i2c_cfg_t* cfg)
 {
 	assert(cfg != NULL);
 	assert(cfg->clk_freq_hz > 0);
+	assert(cfg->timeout_ticks > 0);
 	
 	uint32_t pclk1 = RCC_GetPCLK1();
 	uint8_t freq = calculate_freq(pclk1);
@@ -104,11 +120,19 @@ void I2C_Init(const i2c_cfg_t* cfg)
 	
 	I2C_Queue_Init(&bus_ctrl[bus].queue);
 	
-	configure_peripheral(bus, cfg, pclk1, freq);
+	bus_ctrl[bus].bus_cfg = (i2c_bus_cfg_t)
+	{
+		.clk_mode = cfg->clk_mode,
+		.clk_freq_hz = cfg->clk_freq_hz, 
+		.pclk1 = pclk1, 
+		.freq = freq, 
+		.timeout_ticks = cfg->timeout_ticks, 
+	};
+	
+	configure_peripheral(bus);
 	bus_ctrl[bus].is_initialized = true;
 	
-	volatile i2c_t* i2c = I2C_PORT_ADDR(bus);
-	MMIO_WriteBitsRMW(&i2c->CR1, I2C_CR1_EN_OFFSET, 1, 1);
+	set_interrupts(bus, true);
 	
 	NVIC_EnableInterrupt(irqs_by_bus[bus][I2C_IRQ_TYPE_EV]);
 	NVIC_EnableInterrupt(irqs_by_bus[bus][I2C_IRQ_TYPE_ER]);
@@ -172,25 +196,26 @@ void I2C3_ER_Handler(void)
 	handle_error(I2C_BUS_3);
 }
 
-static void configure_peripheral(i2c_bus_t bus, const i2c_cfg_t* cfg, uint32_t pclk1, uint8_t freq)
+static void configure_peripheral(i2c_bus_t bus)
 {
 	volatile i2c_t* i2c = I2C_PORT_ADDR(bus);
 	
+	const i2c_bus_cfg_t* cfg = &bus_ctrl[bus].bus_cfg;
+	
 	MMIO_WriteBitsRMW(&i2c->CR1, I2C_CR1_EN_OFFSET, 1, 0);
 	
-	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_FREQ_OFFSET, I2C_CR2_FREQ_WIDTH, freq);
-	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_ITERREN_OFFSET, 1, 1);
-	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_ITEVTEN_OFFSET, 1, 1);
-	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_ITBUFEN_OFFSET, 1, 1);
+	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_FREQ_OFFSET, I2C_CR2_FREQ_WIDTH, cfg->freq);
 	
-	uint32_t ccr =  calculate_ccr(cfg->clk_mode, cfg->clk_freq_hz, pclk1) |
+	uint32_t ccr =  calculate_ccr(cfg->clk_mode, cfg->clk_freq_hz, cfg->pclk1) |
 		(cfg->clk_mode != I2C_CLK_MODE_STANDARD) << I2C_CCR_MODE_OFFSET |
 			(cfg->clk_mode == I2C_CLK_MODE_FAST_DC_16_9) << I2C_CCR_DUTY_OFFSET;
 	
 	MMIO_WriteBitsDirect(&i2c->CCR, 0, I2C_CCR_WIDTH, ccr);
 	
-	uint8_t trise = calculate_trise(cfg->clk_mode, pclk1); 
+	uint8_t trise = calculate_trise(cfg->clk_mode, cfg->pclk1); 
 	MMIO_WriteBitsDirect(&i2c->TRISE, 0, I2C_TRISE_WIDTH, trise);
+	
+	MMIO_WriteBitsRMW(&i2c->CR1, I2C_CR1_EN_OFFSET, 1, 1);
 }
 
 static uint8_t calculate_freq(uint32_t pclk1)
@@ -279,10 +304,17 @@ static void update_i2c_bus(i2c_bus_t bus)
 	i2c_queue_t* queue = &bus_ctrl[bus].queue;
 	i2c_req_t* req;
 	
+	if (fsm_state != I2C_FSM_STATE_DONE && fsm_state != I2C_FSM_STATE_IDLE)
+	{
+		bool is_req_timeout = bus_ctrl[bus].bus_cfg.timeout_ticks < Ticks_GetTick() - bus_ctrl[bus].req_start_ticks;
+		
+		if (fsm_state == I2C_FSM_STATE_ERROR || is_req_timeout)
+			recover_i2c_bus(bus);
+	}
+	
 	if (fsm_state == I2C_FSM_STATE_DONE)
 	{
-		if (bus_ctrl[bus].req->state != I2C_BUS_REQ_ERROR)
-			bus_ctrl[bus].req->state = I2C_BUS_REQ_DONE;
+		bus_ctrl[bus].req->state = bus_ctrl[bus].fsm.ctx.has_failed ? I2C_BUS_REQ_ERROR : I2C_BUS_REQ_DONE;
 		
 		I2C_Queue_Dequeue(queue, &req);
 		bus_ctrl[bus].req = NULL;
@@ -299,18 +331,45 @@ static void update_i2c_bus(i2c_bus_t bus)
 	}
 	
 	req->state = I2C_BUS_REQ_IN_PROGRESS;
-	bus_ctrl[bus].req = req;
 	
 	i2c_callback_ctx_t ctx = 
 	{
 		.fsm = &bus_ctrl[bus].fsm,
 		.bus = bus,
 		.req = req,
-		.byte_counter = 0
+		.byte_counter = 0,
+		.has_failed = false
 	};
 	
 	I2C_FSM_Init(&bus_ctrl[bus].fsm, I2C_FSM_GetCtrlWriteCallbacks(), ctx); // until we implement all the others, this is just ctrl write
+	
+	bus_ctrl[bus].req = req;
+	bus_ctrl[bus].req_start_ticks = Ticks_GetTick();
+	
 	I2C_FSM_SetState(&bus_ctrl[bus].fsm, I2C_FSM_STATE_START);
+}
+
+static void recover_i2c_bus(i2c_bus_t bus)
+{
+	set_interrupts(bus, false);
+	
+	volatile i2c_t* i2c = I2C_PORT_ADDR(bus);
+	
+	MMIO_WriteBitsRMW(&i2c->CR1, I2C_CR1_SWRST_OFFSET, 1, 1);
+	
+	for (volatile uint32_t i = 0; i < SWRST_RELEASE_SPINS; i++) { }
+		
+	MMIO_WriteBitsRMW(&i2c->CR1, I2C_CR1_SWRST_OFFSET, 1, 0);
+	
+	configure_peripheral(bus);
+	
+	bus_ctrl[bus].fsm.ctx.has_failed = true;
+	bus_ctrl[bus].fsm.state = I2C_FSM_STATE_DONE;
+	
+	NVIC_ClearPendingInterrupt(irqs_by_bus[bus][I2C_IRQ_TYPE_EV]);
+	NVIC_ClearPendingInterrupt(irqs_by_bus[bus][I2C_IRQ_TYPE_ER]);
+	
+	set_interrupts(bus, true);
 }
 
 static void handle_event(i2c_bus_t bus)
@@ -326,5 +385,27 @@ static void handle_error(i2c_bus_t bus)
 	if (!bus_ctrl[bus].is_initialized)
 		return;
 	
+	if (bus_ctrl[bus].req == NULL)
+	{
+		volatile i2c_t* i2c = I2C_PORT_ADDR(bus);
+		MMIO_WriteBitsRMW(&i2c->SR1, I2C_SR1_BERR_OFFSET, 1, 0);
+		MMIO_WriteBitsRMW(&i2c->SR1, I2C_SR1_ARLO_OFFSET, 1, 0);
+		MMIO_WriteBitsRMW(&i2c->SR1, I2C_SR1_AF_OFFSET, 1, 0);
+		MMIO_WriteBitsRMW(&i2c->SR1, I2C_SR1_OVR_OFFSET, 1, 0);
+			
+		return;
+	}
+	
 	I2C_FSM_HandleError(&bus_ctrl[bus].fsm);
+	
+	if (bus_ctrl[bus].fsm.state == I2C_FSM_STATE_ERROR)
+		set_interrupts(bus, false);
+}
+
+static void set_interrupts(i2c_bus_t bus, bool enable)
+{
+	volatile i2c_t* i2c = I2C_PORT_ADDR(bus);
+	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_ITERREN_OFFSET, 1, enable ? 1 : 0);
+	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_ITEVTEN_OFFSET, 1, enable ? 1 : 0);
+	MMIO_WriteBitsRMW(&i2c->CR2, I2C_CR2_ITBUFEN_OFFSET, 1, enable ? 1 : 0);
 }

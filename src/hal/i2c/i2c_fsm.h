@@ -27,6 +27,7 @@ typedef struct
 	i2c_bus_t bus;
 	i2c_req_t* req;
 	uint32_t byte_counter;
+	volatile bool has_failed;
 } i2c_callback_ctx_t;
 
 typedef void i2c_fsm_callback_t(i2c_callback_ctx_t*);

@@ -23,3 +23,15 @@ void NVIC_EnableInterrupt(uint8_t irq_n)
 
 	MMIO_WriteBitsDirect(&iser->REGS[reg], field, 1, 1);
 }
+
+void NVIC_ClearPendingInterrupt(uint8_t irq_n)
+{
+	assert(irq_n < NUM_INTERRUPTS);
+
+	volatile nvic_regs_t* iser = NVIC_ICPR_REGS;
+
+	uint8_t reg = NVIC_REG(irq_n);
+	uint8_t field = NVIC_FIELD(irq_n);
+
+	MMIO_WriteBitsDirect(&iser->REGS[reg], field, 1, 1);
+}

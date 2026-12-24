@@ -70,6 +70,7 @@ typedef struct
 	i2c_scl_pin_t scl_pin;
 	i2c_clk_mode_t clk_mode;
 	uint32_t clk_freq_hz;
+	uint32_t timeout_ticks;
 } i2c_cfg_t;
 
 typedef struct
